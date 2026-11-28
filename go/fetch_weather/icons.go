@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"math"
+	"strings"
 )
 
 func weatherIcon(iconName string) string {
@@ -56,15 +57,12 @@ func roundTo(v float32, step float32) float32 {
 // return icon for temp trend
 func trendIcon(avgTemps []float32) string {
 	// TODO: way to signal one of the temp differences is much larger than the other
-	var retStr string
+	var retStr strings.Builder
 	for i := 0; i < len(avgTemps)-1; i++ {
-		retStr += changeIcon(avgTemps[i], avgTemps[i+1])
+		retStr.WriteString(changeIcon(avgTemps[i], avgTemps[i+1]))
 	}
 
-	// if retStr == "➡️➡️" {
-	// 		return ""
-	// 	}
-	return retStr
+	return retStr.String()
 }
 func getWindIcon(msec float32) string {
 	switch {
