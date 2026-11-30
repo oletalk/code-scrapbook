@@ -2,7 +2,7 @@ package main
 
 import (
 	"fmt"
-	"strings"
+	"github.com/oletalk/code-scrapbook/waybarutil"
 	"time"
 )
 
@@ -14,10 +14,10 @@ const (
 	TREND_DAYS         = 3
 )
 
-func createForecast(input OneCallResult, lastModifiedTime string) (WaybarOutput, error) {
+func createForecast(input OneCallResult, lastModifiedTime string) (waybarutil.WaybarOutput, error) {
 
 	now := time.Now()
-	var out WaybarOutput
+	var out waybarutil.WaybarOutput
 	var tooltip []string
 	currWeather := input.Current.Temp
 	feelsLike := input.Current.Feels_like
@@ -25,9 +25,9 @@ func createForecast(input OneCallResult, lastModifiedTime string) (WaybarOutput,
 	// CREATE TEXT IN MAIN DISPLAY
 	icon := weatherIcon(input.Current.Weather[0].Icon)
 	if int64(feelsLike) != int64(currWeather) {
-		out.Text = fmt.Sprintf("%s %.0f%s (%.0f%s)", icon, currWeather, deg, feelsLike, deg)
+		out.SetText(fmt.Sprintf("%s %.0f%s (%.0f%s)", icon, currWeather, deg, feelsLike, deg))
 	} else {
-		out.Text = fmt.Sprintf("%s %.0f%s", icon, currWeather, deg)
+		out.SetText(fmt.Sprintf("%s %.0f%s", icon, currWeather, deg))
 	}
 
 	// CREATE TOOLTIP
@@ -96,11 +96,12 @@ func createForecast(input OneCallResult, lastModifiedTime string) (WaybarOutput,
 			}
 			tooltip = append(tooltip, "⚠️ "+aldescr)
 			out.Text += "⚠️"
+			out.Class = "has-warning"
 		}
 	}
 
 	// join them all
-	out.Tooltip = strings.Join(tooltip, "\n")
+	out.SetTooltip(tooltip)
 	return out, nil
 }
 
