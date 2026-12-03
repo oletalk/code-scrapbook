@@ -73,6 +73,12 @@ func GetHostHeader(r *http.Request) string {
 	} else {
 		hostHeader = "http://" + hostHeader
 	}
+	vals := r.Header.Values("X-Forwarded-For")
+	if len(vals) > 0 {
+		for v := range vals {
+			log.Printf("X-F-F: %s", vals[v])
+		}
+	}
 	return hostHeader
 }
 
