@@ -16,7 +16,7 @@ glib = "0.20"
 ical = "0.11"
 
 # Dates
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
 
 # XDG-style home dir lookup
 dirs = "5"
@@ -24,3 +24,10 @@ dirs = "5"
 # Recursive directory walk (vdirsyncer lays events out as one .ics per file,
 # often in per-collection subfolders)
 walkdir = "2"
+
+# RRULE (recurring event) expansion
+rrule = "0.14"
+
+# JSON export of upcoming reminders
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

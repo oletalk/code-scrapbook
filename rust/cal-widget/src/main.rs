@@ -8,16 +8,21 @@ use std::rc::Rc;
 
 /* TODO: shrink font in main calendar so it's a sensible size
  *  format of DTSTART/DTEND seems to be 20190427T130000Z */
-use chrono::{Datelike, NaiveDate, NaiveTime};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc};
 use gtk::gdk::Display;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk::{Application, ApplicationWindow, CssProvider};
+use rrule::{RRuleSet, Tz};
+
+mod reminders;
 
 const APP_ID: &str = "uk.co.oletalk.cal-widget";
-const CALENDAR_DIR: &str = ".calendars/all";
+const CALENDAR_DIR: &str = ".calendars"; // was ".calendars/all"
 const CONFIG_SUBDIR: &str = "cal-widget";
 const STYLE_CSS_FILENAME: &str = "style.css";
+const DISCLAIMER_STRING: &str =
+    "Warning: external changes made to recurring appointments may not be shown in this calendar";
 
 /// One parsed event, reduced to just what the widget needs.
 #[derive(Clone, Debug)]
@@ -105,6 +110,15 @@ fn load_css() {
 }
 
 fn main() -> glib::ExitCode {
+    // `cal-widget --export-reminders [PATH]` writes the reminders due in the
+    // next 15 minutes to a JSON file and exits without opening a window.
+    // Handled before GTK sees the arguments, so it also works headless
+    // (cron, a systemd timer, a Waybar module).
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--export-reminders") {
+        return reminders::run_export_cli(args.get(2).map(PathBuf::from));
+    }
+
     let app = Application::builder().application_id(APP_ID).build();
     app.connect_startup(|_| load_css());
     app.connect_activate(build_ui);
@@ -125,10 +139,13 @@ fn build_ui(app: &Application) {
     root.set_margin_bottom(8);
     root.set_margin_start(8);
     root.set_margin_end(8);
+    root.add_css_class("rootwin");
 
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let prev_btn = gtk::Button::from_icon_name("go-previous-symbolic");
     let next_btn = gtk::Button::from_icon_name("go-next-symbolic");
+    prev_btn.add_css_class("nav-arrow");
+    next_btn.add_css_class("nav-arrow");
     let month_label = gtk::Label::new(None);
     month_label.set_hexpand(true);
     month_label.add_css_class("title-2");
@@ -138,10 +155,19 @@ fn build_ui(app: &Application) {
     header.append(&next_btn);
 
     let grid_container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    grid_container.add_css_class("calendar-frame");
 
     root.append(&header);
     root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     root.append(&grid_container);
+
+    let disclaimer_row = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let disclaimer = gtk::Label::new(Some(DISCLAIMER_STRING));
+    disclaimer.set_hexpand(true);
+    disclaimer.add_css_class("disclaimer");
+    disclaimer_row.append(&disclaimer);
+    root.append(&disclaimer_row);
+
     let quit_row = gtk::Button::new();
     quit_row.add_css_class("quit-button");
     let quit_label = gtk::Label::new(Some("Quit"));
@@ -228,8 +254,8 @@ fn build_month_grid(
     events: &HashMap<NaiveDate, Vec<EventEntry>>,
 ) -> gtk::Grid {
     let grid = gtk::Grid::new();
-    grid.set_row_spacing(4);
-    grid.set_column_spacing(4);
+    grid.set_row_spacing(0);
+    grid.set_column_spacing(0);
     grid.set_row_homogeneous(true);
     grid.set_column_homogeneous(true);
 
@@ -306,8 +332,8 @@ fn build_day_cell(
     // celltext.set_halign(gtk::Align::End);
     // cell.append(&celltext);
     cell.add_css_class("card");
-    cell.set_margin_top(2);
-    cell.set_margin_bottom(2);
+    cell.set_margin_top(1);
+    cell.set_margin_bottom(0);
     cell.upcast()
 }
 
@@ -331,11 +357,13 @@ fn events_tooltip(allevents: &str) -> String {
 /// Scan ~/.calendars/all/**/*.ics and return events that fall within
 /// `month_start`'s month, keyed by date.
 ///
-/// Note: this reads DTSTART/DTEND/SUMMARY only. Recurring events (RRULE)
-/// are not expanded here — only the recorded occurrence's own DTSTART is
-/// used. Expanding RRULEs properly would need a dedicated crate (e.g.
-/// `rrule`) plus EXDATE/RECURRENCE-ID handling; flagging that as a
-/// follow-up rather than faking it.
+/// Note: this reads UID/RECURRENCE-ID/DTSTART/DTEND/SUMMARY/LOCATION/RRULE/
+/// EXDATE/STATUS only. RRULE occurrences are expanded with the `rrule`
+/// crate, bounded to the requested month. RECURRENCE-ID overrides (one
+/// occurrence of a series edited individually) are matched to their series
+/// by UID and replace the original occurrence. Overrides are only matched
+/// within the same .ics file, and `RANGE=THISANDFUTURE` isn't handled.
+/// TZID params on DTSTART/DTEND/RRULE/EXDATE/RECURRENCE-ID aren't handled.
 fn load_events_for_month(month_start: NaiveDate) -> HashMap<NaiveDate, Vec<EventEntry>> {
     let mut out: HashMap<NaiveDate, Vec<EventEntry>> = HashMap::new();
 
@@ -355,7 +383,7 @@ fn load_events_for_month(month_start: NaiveDate) -> HashMap<NaiveDate, Vec<Event
         .filter(|e| e.path().extension().map(|x| x == "ics").unwrap_or(false))
     {
         let path = entry.path().to_path_buf();
-        for ev in parse_ics_file(&path) {
+        for ev in parse_ics_file(&path, month_start, month_end) {
             if ev.date_start >= month_start && ev.date_start < month_end {
                 out.entry(ev.date_start).or_default().push(ev);
             }
@@ -373,60 +401,198 @@ fn calendar_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(CALENDAR_DIR))
 }
 
-fn parse_ics_file(path: &PathBuf) -> Vec<EventEntry> {
-    let mut results = Vec::new();
+/// One VEVENT's relevant properties, kept as raw strings. Turning these
+/// into `EventEntry`s is a second step, because an override (a VEVENT with
+/// RECURRENCE-ID) can appear before or after the master it modifies, so all
+/// VEVENTs in a file have to be read before any RRULE is expanded.
+struct RawEvent {
+    uid: Option<String>,
+    recurrence_id: Option<String>,
+    dtstart: Option<String>,
+    dtend: Option<String>,
+    rrule: Option<String>,
+    exdates: Vec<String>,
+    summary: String,
+    location: Option<String>,
+    cancelled: bool,
+    alarms: Vec<RawAlarm>,
+}
+
+/// One VALARM inside a VEVENT, kept as raw strings like `RawEvent`.
+struct RawAlarm {
+    /// TRIGGER value: a duration ("-PT15M") or, with VALUE=DATE-TIME,
+    /// an absolute UTC time ("20261205T180000Z").
+    trigger: Option<String>,
+    /// TRIGGER;RELATED=END — the duration counts from the event's end.
+    trigger_related_end: bool,
+    /// TRIGGER;VALUE=DATE-TIME — `trigger` is an absolute time.
+    trigger_absolute: bool,
+    action: Option<String>,
+    description: Option<String>,
+    /// REPEAT count and the DURATION between repeats.
+    repeat: u32,
+    repeat_interval: Option<String>,
+}
+
+/// Pass 1: read every VEVENT in the file into a `RawEvent`.
+fn read_raw_events(path: &PathBuf) -> Vec<RawEvent> {
+    let mut events = Vec::new();
 
     let file = match File::open(path) {
         Ok(f) => f,
-        Err(_) => return results,
+        Err(_) => return events,
     };
-    let buf = BufReader::new(file);
-    let parser = ical::IcalParser::new(buf);
+    let parser = ical::IcalParser::new(BufReader::new(file));
 
     for cal in parser.filter_map(|c| c.ok()) {
         for vevent in cal.events {
-            let mut dtstart_raw: Option<String> = None;
-            let mut dtend_raw: Option<String> = None;
-            let mut summary = String::from("(untitled)");
-            let mut location: Option<String> = None;
+            let mut raw = RawEvent {
+                uid: None,
+                recurrence_id: None,
+                dtstart: None,
+                dtend: None,
+                rrule: None,
+                exdates: Vec::new(),
+                summary: String::from("(untitled)"),
+                location: None,
+                cancelled: false,
+                alarms: Vec::new(),
+            };
 
             for prop in &vevent.properties {
+                let Some(value) = &prop.value else {
+                    continue;
+                };
                 match prop.name.as_str() {
-                    "DTSTART" => {
-                        if let Some(v) = &prop.value {
-                            dtstart_raw = Some(v.clone());
-                        }
-                    }
-                    "DTEND" => {
-                        if let Some(v) = &prop.value {
-                            dtend_raw = Some(v.clone());
-                        }
-                    }
-                    "SUMMARY" => {
-                        if let Some(v) = &prop.value {
-                            summary = v.clone();
-                        }
-                    }
-                    "LOCATION" => {
-                        if let Some(v) = &prop.value {
-                            location = Some(v.clone());
-                        }
-                    }
+                    "UID" => raw.uid = Some(value.clone()),
+                    "RECURRENCE-ID" => raw.recurrence_id = Some(value.clone()),
+                    "DTSTART" => raw.dtstart = Some(value.clone()),
+                    "DTEND" => raw.dtend = Some(value.clone()),
+                    "RRULE" => raw.rrule = Some(value.clone()),
+                    "EXDATE" => raw.exdates.push(value.clone()),
+                    "SUMMARY" => raw.summary = value.clone(),
+                    "LOCATION" => raw.location = Some(value.clone()),
+                    "STATUS" => raw.cancelled = value.eq_ignore_ascii_case("CANCELLED"),
                     _ => {}
                 }
             }
 
-            if let (Some(raw1), Some(raw2)) = (dtstart_raw, dtend_raw) {
-                let (parseddate_start, parseddate_end) =
-                    (parse_ics_date(&raw1), parse_ics_date(&raw2));
+            for valarm in &vevent.alarms {
+                let mut alarm = RawAlarm {
+                    trigger: None,
+                    trigger_related_end: false,
+                    trigger_absolute: false,
+                    action: None,
+                    description: None,
+                    repeat: 0,
+                    repeat_interval: None,
+                };
+                for prop in &valarm.properties {
+                    let Some(value) = &prop.value else {
+                        continue;
+                    };
+                    match prop.name.as_str() {
+                        "TRIGGER" => {
+                            alarm.trigger = Some(value.clone());
+                            for (name, values) in prop.params.iter().flatten() {
+                                let has = |v: &str| values.iter().any(|x| x.eq_ignore_ascii_case(v));
+                                match name.as_str() {
+                                    "RELATED" => alarm.trigger_related_end = has("END"),
+                                    "VALUE" => alarm.trigger_absolute = has("DATE-TIME"),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        "ACTION" => alarm.action = Some(value.clone()),
+                        "DESCRIPTION" => alarm.description = Some(value.clone()),
+                        "REPEAT" => alarm.repeat = value.trim().parse().unwrap_or(0),
+                        "DURATION" => alarm.repeat_interval = Some(value.clone()),
+                        _ => {}
+                    }
+                }
+                raw.alarms.push(alarm);
+            }
 
+            events.push(raw);
+        }
+    }
+
+    events
+}
+
+/// Pass 2: turn the raw VEVENTs into display entries.
+///
+/// A VEVENT with RECURRENCE-ID is an edit of a single occurrence of the
+/// series sharing its UID. RECURRENCE-ID holds the occurrence's *original*
+/// start, so it is added to the master's EXDATEs (the original occurrence
+/// disappears), while the override itself is shown as an ordinary event at
+/// its own, possibly different, DTSTART/DTEND.
+fn parse_ics_file(path: &PathBuf, month_start: NaiveDate, month_end: NaiveDate) -> Vec<EventEntry> {
+    let raw_events = read_raw_events(path);
+    let overridden = overridden_occurrences(&raw_events);
+
+    let mut results = Vec::new();
+
+    for ev in &raw_events {
+        // A cancelled override still suppresses its original occurrence
+        // (it is in `overridden` above); it just isn't displayed itself.
+        if ev.cancelled {
+            continue;
+        }
+
+        let (Some(raw_start), Some(raw_end)) = (&ev.dtstart, &ev.dtend) else {
+            continue;
+        };
+        let (parseddate_start, parseddate_end) =
+            (parse_ics_date(raw_start), parse_ics_date(raw_end));
+        let (Some(base_date_start), Some(base_date_end)) =
+            (parseddate_start.date_part, parseddate_end.date_part)
+        else {
+            continue;
+        };
+
+        match (&ev.rrule, &ev.recurrence_id) {
+            // Master of a recurring series: expand, minus its own EXDATEs
+            // and minus any occurrences that have been overridden.
+            (Some(rrule_value), None) => {
+                let mut exdates = ev.exdates.clone();
+                if let Some(rids) = ev.uid.as_deref().and_then(|u| overridden.get(u)) {
+                    exdates.extend(rids.iter().map(|r| r.to_string()));
+                }
+
+                let duration_days = (base_date_end - base_date_start).num_days();
+                match expand_recurrence(raw_start, rrule_value, &exdates, month_start, month_end) {
+                    Ok(occurrences) => {
+                        for occ_start in occurrences {
+                            results.push(EventEntry {
+                                date_start: occ_start,
+                                time_start: parseddate_start.time_part,
+                                date_end: Some(occ_start + Duration::days(duration_days)),
+                                time_end: parseddate_end.time_part,
+                                location: ev.location.clone(),
+                                summary: ev.summary.clone(),
+                                all_day: parseddate_start.all_day,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "cal-widget: couldn't expand RRULE for '{}' in {}: {err}",
+                            ev.summary,
+                            path.display()
+                        );
+                    }
+                }
+            }
+            // Plain one-off event, or an override of a single occurrence.
+            _ => {
                 results.push(EventEntry {
-                    date_start: parseddate_start.date_part.unwrap(),
+                    date_start: base_date_start,
                     time_start: parseddate_start.time_part,
-                    date_end: parseddate_end.date_part,
+                    date_end: Some(base_date_end),
                     time_end: parseddate_end.time_part,
-                    location,
-                    summary,
+                    location: ev.location.clone(),
+                    summary: ev.summary.clone(),
                     all_day: parseddate_start.all_day,
                 });
             }
@@ -434,6 +600,105 @@ fn parse_ics_file(path: &PathBuf) -> Vec<EventEntry> {
     }
 
     results
+}
+
+/// uid -> original start (RECURRENCE-ID) of every occurrence that has been
+/// overridden by a separate VEVENT in the same file.
+fn overridden_occurrences(raw_events: &[RawEvent]) -> HashMap<&str, Vec<&str>> {
+    let mut overridden: HashMap<&str, Vec<&str>> = HashMap::new();
+    for ev in raw_events {
+        if let (Some(uid), Some(rid)) = (&ev.uid, &ev.recurrence_id) {
+            overridden
+                .entry(uid.as_str())
+                .or_default()
+                .push(rid.as_str());
+        }
+    }
+    overridden
+}
+
+/// Expands an RRULE into concrete occurrence dates, bounded to a padded
+/// window around `[window_start, window_end)`. Callers should still
+/// filter the result against the exact window, since the padding exists
+/// only to sidestep before()/after() boundary edge cases.
+///
+/// Limitation: assumes `dtstart_raw`/`exdate_raws` are either UTC
+/// ("...Z") or floating date-times/all-day values, matching the rest of
+/// this app's DTSTART handling — TZID params aren't resolved.
+fn expand_recurrence(
+    dtstart_raw: &str,
+    rrule_raw: &str,
+    exdate_raws: &[String],
+    window_start: NaiveDate,
+    window_end: NaiveDate,
+) -> Result<Vec<NaiveDate>, String> {
+    // Pad a day on each side so we don't have to reason about whether
+    // after()/before() are inclusive at midnight; the caller re-filters
+    // to the exact month anyway.
+    let after = (window_start - Duration::days(1))
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+    let before = (window_end + Duration::days(1))
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+
+    let occurrences = expand_recurrence_between(dtstart_raw, rrule_raw, exdate_raws, after, before)?;
+    Ok(occurrences.into_iter().map(|dt| dt.date_naive()).collect())
+}
+
+/// Expands an RRULE into concrete occurrence start times between `after`
+/// and `before` (the rrule crate treats both bounds as inclusive). Same
+/// UTC/floating/all-day limitations as `expand_recurrence`; floating
+/// values are interpreted by the rrule crate as local time.
+fn expand_recurrence_between(
+    dtstart_raw: &str,
+    rrule_raw: &str,
+    exdate_raws: &[String],
+    after: DateTime<Utc>,
+    before: DateTime<Utc>,
+) -> Result<Vec<DateTime<Tz>>, String> {
+    let mut rrule_text = format!(
+        "DTSTART:{}\nRRULE:{}",
+        normalize_dt_for_rrule(dtstart_raw),
+        rrule_raw
+    );
+
+    // EXDATE values may arrive as one comma-separated list per property,
+    // and there can be more than one EXDATE property; flatten both.
+    let exdate_all: Vec<String> = exdate_raws
+        .iter()
+        .flat_map(|raw| raw.split(',').map(normalize_dt_for_rrule))
+        .collect();
+    if !exdate_all.is_empty() {
+        rrule_text.push_str(&format!("\nEXDATE:{}", exdate_all.join(",")));
+    }
+
+    let rrule_set: RRuleSet = rrule_text
+        .parse()
+        .map_err(|e| format!("bad RRULE '{rrule_raw}': {e}"))?;
+
+    // 1000 occurrences is generous for anything landing in a ~1-month
+    // window short of a sub-hourly RRULE, which isn't a realistic
+    // calendar appointment.
+    let result = rrule_set
+        .after(after.with_timezone(&Tz::UTC))
+        .before(before.with_timezone(&Tz::UTC))
+        .all(1000);
+
+    Ok(result.dates)
+}
+
+/// All-day RRULE/EXDATE values ("20260817") have no time component;
+/// the rrule crate's textual parser wants a full DATE-TIME, so pin
+/// them to UTC midnight.
+fn normalize_dt_for_rrule(raw: &str) -> String {
+    if raw.contains('T') {
+        raw.to_string()
+    } else {
+        format!("{raw}T000000Z")
+    }
 }
 
 /// Parses the date portion out of an ICS DTSTART value. Handles both
