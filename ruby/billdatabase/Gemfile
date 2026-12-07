@@ -1,10 +1,11 @@
 # frozen_string_literal: true
 
 source 'https://rubygems.org'
-gem 'net-sftp', '~> 4.0.0'
-gem 'pg', '~> 1.5.3'
-gem 'puma','~> 7.2.1'
-gem 'sinatra', '~> 4.2.0'
+ruby '>= 3.4'
+gem 'net-sftp', '~> 4.2'
+gem 'pg', '~> 1.7'
+gem 'puma','~> 8.1'
+gem 'sinatra', '~> 4.2'
 gem 'rspec'
 gem 'rubocop', '~> 1.71', '>= 1.71.1'
 

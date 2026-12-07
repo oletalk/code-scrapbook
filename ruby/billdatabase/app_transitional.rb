@@ -129,11 +129,6 @@ class BillDatabase < Sinatra::Base
     doc = d.file_contents(floc)
     puts 'fetching from remote...'
     puts doc
-    fname = File.basename(doc)
-    opts = {
-      filename: fname,
-      type: 'text/html'
-    }
     if File.exist?(doc)
       content_type TypeFor(doc)
       #  content_type 'application/octet-stream'

@@ -60,7 +60,7 @@ module Sftp
     bname = File.basename(remoteurl)
     fname1 = "/tmp/bdb_#{dirhash}_#{bname}"
     begin
-      sftp.download!(remoteurl, fname1) do |event, _downloader, *args|
+      sftp.download!(remoteurl, fname1) do |event, _downloader, *_args|
         case event
         when :open
           log_info '   ## starting download'
@@ -68,7 +68,7 @@ module Sftp
           log_info '   ## complete'
         end
       end
-    rescue Exception => e
+    rescue StandardError => e
       log_error 'SFTP download failed'
       log_error e.message
       fname1 = 'DOWNLOAD_FAILED'
