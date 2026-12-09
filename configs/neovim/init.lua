@@ -16,3 +16,5 @@ require "pluginsetup"
 require("filetype")
 -- all config EXCEPT lazy init
 require "config"
+-- any custom functions
+require "custom"
