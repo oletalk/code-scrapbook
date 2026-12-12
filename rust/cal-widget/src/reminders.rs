@@ -79,7 +79,11 @@ pub fn upcoming_reminders(now: DateTime<Utc>, window: Duration) -> Vec<Reminder>
     for r in &mut out {
         r.seconds_until = (r.trigger_at.with_timezone(&Utc) - now).num_seconds();
     }
-    out.sort_by(|a, b| a.trigger_at.cmp(&b.trigger_at).then_with(|| a.summary.cmp(&b.summary)));
+    out.sort_by(|a, b| {
+        a.trigger_at
+            .cmp(&b.trigger_at)
+            .then_with(|| a.summary.cmp(&b.summary))
+    });
     out
 }
 
@@ -129,7 +133,9 @@ pub fn run_export_cli(path: Option<PathBuf>) -> glib::ExitCode {
     };
     match export_upcoming_reminders(&path) {
         Ok(n) => {
-            println!("cal-widget: wrote {n} reminder(s) to {}", path.display());
+            if n > 0 {
+                println!("cal-widget: wrote {n} reminder(s) to {}", path.display());
+            }
             glib::ExitCode::SUCCESS
         }
         Err(err) => {
@@ -141,7 +147,10 @@ pub fn run_export_cli(path: Option<PathBuf>) -> glib::ExitCode {
 
 enum Trigger {
     /// Offset from the event's start, or from its end if `from_end`.
-    Relative { offset: Duration, from_end: bool },
+    Relative {
+        offset: Duration,
+        from_end: bool,
+    },
     Absolute(DateTime<Utc>),
 }
 
@@ -239,7 +248,10 @@ fn reminders_in_file(path: &Path, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec
                                     exdates
                                         .iter()
                                         .map(|x| {
-                                            x.split(',').map(floating_midnight).collect::<Vec<_>>().join(",")
+                                            x.split(',')
+                                                .map(floating_midnight)
+                                                .collect::<Vec<_>>()
+                                                .join(",")
                                         })
                                         .collect(),
                                 )
@@ -252,7 +264,13 @@ fn reminders_in_file(path: &Path, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec
                             // fire times are re-filtered exactly below.
                             let lo = from - shift - last_repeat - Duration::minutes(1);
                             let hi = to - shift + Duration::minutes(1);
-                            match expand_recurrence_between(&dtstart_rr, rrule_value, &exdates_rr, lo, hi) {
+                            match expand_recurrence_between(
+                                &dtstart_rr,
+                                rrule_value,
+                                &exdates_rr,
+                                lo,
+                                hi,
+                            ) {
                                 Ok(v) => v.into_iter().map(|d| d.with_timezone(&Utc)).collect(),
                                 Err(err) => {
                                     eprintln!(
@@ -288,7 +306,11 @@ fn reminders_in_file(path: &Path, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec
 /// REPEAT spaced by DURATION.
 fn repeat_offsets(alarm: &RawAlarm) -> Vec<Duration> {
     let mut v = vec![Duration::zero()];
-    if let Some(step) = alarm.repeat_interval.as_deref().and_then(parse_ics_duration) {
+    if let Some(step) = alarm
+        .repeat_interval
+        .as_deref()
+        .and_then(parse_ics_duration)
+    {
         if step > Duration::zero() {
             // Cap REPEAT so a silly value can't blow up the loop.
             for i in 1..=alarm.repeat.min(100) {
@@ -320,7 +342,11 @@ fn ics_to_utc(raw: &str) -> Option<DateTime<Utc>> {
     } else if raw.contains('T') {
         local_to_utc(NaiveDateTime::parse_from_str(raw, "%Y%m%dT%H%M%S").ok()?)
     } else {
-        local_to_utc(NaiveDate::parse_from_str(raw, "%Y%m%d").ok()?.and_hms_opt(0, 0, 0)?)
+        local_to_utc(
+            NaiveDate::parse_from_str(raw, "%Y%m%d")
+                .ok()?
+                .and_hms_opt(0, 0, 0)?,
+        )
     }
 }
 

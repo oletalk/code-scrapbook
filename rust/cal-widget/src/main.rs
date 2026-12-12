@@ -8,6 +8,8 @@ use std::rc::Rc;
 
 /* TODO: shrink font in main calendar so it's a sensible size
  *  format of DTSTART/DTEND seems to be 20190427T130000Z */
+#[cfg(test)]
+use chrono::TimeZone;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, Utc};
 use gtk::gdk::Display;
 use gtk::glib;
@@ -23,6 +25,7 @@ const CONFIG_SUBDIR: &str = "cal-widget";
 const STYLE_CSS_FILENAME: &str = "style.css";
 const DISCLAIMER_STRING: &str =
     "Warning: external changes made to recurring appointments may not be shown in this calendar";
+const REMINDER_ICON: &str = "🔔";
 
 /// One parsed event, reduced to just what the widget needs.
 #[derive(Clone, Debug)]
@@ -33,6 +36,7 @@ struct EventEntry {
     time_end: Option<NaiveTime>,
     summary: String,
     location: Option<String>,
+    has_reminder: bool,
     all_day: bool,
 }
 
@@ -64,7 +68,12 @@ impl fmt::Display for EventEntry {
         } else {
             String::from("")
         };
-        write!(f, "{} {}\n{}", self.summary, disp_time, disp_location)
+        let disp_alarms = if self.has_reminder { REMINDER_ICON } else { "" };
+        write!(
+            f,
+            "{}{} {}\n{}",
+            disp_alarms, self.summary, disp_time, disp_location
+        )
     }
 }
 
@@ -495,7 +504,8 @@ fn read_raw_events(path: &PathBuf) -> Vec<RawEvent> {
                         "TRIGGER" => {
                             alarm.trigger = Some(value.clone());
                             for (name, values) in prop.params.iter().flatten() {
-                                let has = |v: &str| values.iter().any(|x| x.eq_ignore_ascii_case(v));
+                                let has =
+                                    |v: &str| values.iter().any(|x| x.eq_ignore_ascii_case(v));
                                 match name.as_str() {
                                     "RELATED" => alarm.trigger_related_end = has("END"),
                                     "VALUE" => alarm.trigger_absolute = has("DATE-TIME"),
@@ -571,6 +581,7 @@ fn parse_ics_file(path: &PathBuf, month_start: NaiveDate, month_end: NaiveDate) 
                                 time_end: parseddate_end.time_part,
                                 location: ev.location.clone(),
                                 summary: ev.summary.clone(),
+                                has_reminder: !ev.alarms.is_empty(),
                                 all_day: parseddate_start.all_day,
                             });
                         }
@@ -593,6 +604,7 @@ fn parse_ics_file(path: &PathBuf, month_start: NaiveDate, month_end: NaiveDate) 
                     time_end: parseddate_end.time_part,
                     location: ev.location.clone(),
                     summary: ev.summary.clone(),
+                    has_reminder: !ev.alarms.is_empty(),
                     all_day: parseddate_start.all_day,
                 });
             }
@@ -644,7 +656,8 @@ fn expand_recurrence(
         .unwrap()
         .and_utc();
 
-    let occurrences = expand_recurrence_between(dtstart_raw, rrule_raw, exdate_raws, after, before)?;
+    let occurrences =
+        expand_recurrence_between(dtstart_raw, rrule_raw, exdate_raws, after, before)?;
     Ok(occurrences.into_iter().map(|dt| dt.date_naive()).collect())
 }
 
@@ -659,10 +672,11 @@ fn expand_recurrence_between(
     after: DateTime<Utc>,
     before: DateTime<Utc>,
 ) -> Result<Vec<DateTime<Tz>>, String> {
+    let dtstart_text = normalize_dt_for_rrule(dtstart_raw);
     let mut rrule_text = format!(
         "DTSTART:{}\nRRULE:{}",
-        normalize_dt_for_rrule(dtstart_raw),
-        rrule_raw
+        dtstart_text,
+        match_until_to_dtstart(rrule_raw, &dtstart_text)
     );
 
     // EXDATE values may arrive as one comma-separated list per property,
@@ -688,6 +702,30 @@ fn expand_recurrence_between(
         .all(1000);
 
     Ok(result.dates)
+}
+
+/// RFC 5545 requires UNTIL to be the same kind of value as DTSTART, and the
+/// rrule crate enforces it: a UTC DTSTART needs a UTC UNTIL. All-day events
+/// have a date-only UNTIL ("UNTIL=20260609") but their DTSTART is pinned to
+/// a date-time by `normalize_dt_for_rrule`, so give a date-only UNTIL the
+/// same form (midnight, UTC or floating) as the DTSTART it belongs to.
+/// UNTIL is inclusive, so an occurrence on the UNTIL date itself is kept.
+fn match_until_to_dtstart(rrule_raw: &str, dtstart_text: &str) -> String {
+    let suffix = if dtstart_text.ends_with('Z') {
+        "T000000Z"
+    } else {
+        "T000000"
+    };
+    rrule_raw
+        .split(';')
+        .map(|part| match part.split_once('=') {
+            Some((name, value)) if name.eq_ignore_ascii_case("UNTIL") && !value.contains('T') => {
+                format!("{name}={value}{suffix}")
+            }
+            _ => part.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// All-day RRULE/EXDATE values ("20260817") have no time component;
@@ -724,5 +762,89 @@ fn parse_ics_date(raw: &str) -> ParsedEntry {
         date_part: ndate,
         time_part: ntime,
         all_day,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RULE: &str = "FREQ=WEEKLY;WKST=MO;UNTIL=20260609;INTERVAL=4;BYDAY=WE";
+
+    fn dates(dtstart: &str, rule: &str, from: (i32, u32, u32), to: (i32, u32, u32)) -> Vec<String> {
+        let d = |(y, m, d)| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        expand_recurrence(dtstart, rule, &[], d(from), d(to))
+            .unwrap()
+            .into_iter()
+            .map(|d| d.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn all_day_rule_with_date_until_expands() {
+        // The TheFishPeople delivery: all-day DTSTART + date-only UNTIL.
+        let got = dates("20260121", RULE, (2026, 1, 1), (2026, 12, 31));
+        assert_eq!(
+            got,
+            [
+                "2026-01-21",
+                "2026-02-18",
+                "2026-03-18",
+                "2026-04-15",
+                "2026-05-13"
+            ]
+        );
+    }
+
+    #[test]
+    fn until_date_is_inclusive() {
+        // Weekly on Tuesdays; 9 June 2026 is a Tuesday and equals UNTIL.
+        let got = dates(
+            "20260602",
+            "FREQ=WEEKLY;UNTIL=20260609",
+            (2026, 6, 1),
+            (2026, 6, 30),
+        );
+        assert_eq!(got, ["2026-06-02", "2026-06-09"]);
+    }
+
+    #[test]
+    fn until_is_rewritten_to_match_dtstart() {
+        assert_eq!(
+            match_until_to_dtstart(RULE, "20260121T000000Z"),
+            "FREQ=WEEKLY;WKST=MO;UNTIL=20260609T000000Z;INTERVAL=4;BYDAY=WE"
+        );
+        assert_eq!(
+            match_until_to_dtstart(RULE, "20260121T000000"),
+            "FREQ=WEEKLY;WKST=MO;UNTIL=20260609T000000;INTERVAL=4;BYDAY=WE"
+        );
+        // Already a date-time: untouched.
+        let timed = "FREQ=DAILY;UNTIL=20260609T090000Z";
+        assert_eq!(match_until_to_dtstart(timed, "20260121T090000Z"), timed);
+        // No UNTIL: untouched.
+        assert_eq!(
+            match_until_to_dtstart("FREQ=DAILY;COUNT=3", "20260121T090000Z"),
+            "FREQ=DAILY;COUNT=3"
+        );
+    }
+
+    #[test]
+    fn timed_utc_rule_still_expands() {
+        let got = dates(
+            "20260121T090000Z",
+            "FREQ=DAILY;UNTIL=20260123T090000Z",
+            (2026, 1, 1),
+            (2026, 2, 1),
+        );
+        assert_eq!(got, ["2026-01-21", "2026-01-22", "2026-01-23"]);
+    }
+
+    #[test]
+    fn floating_all_day_start_as_used_by_reminders() {
+        // reminders.rs pins all-day starts to floating local midnight.
+        let from = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let to = Utc.with_ymd_and_hms(2026, 12, 31, 0, 0, 0).unwrap();
+        let got = expand_recurrence_between("20260121T000000", RULE, &[], from, to).unwrap();
+        assert_eq!(got.len(), 5);
     }
 }
