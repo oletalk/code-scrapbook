@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +30,89 @@ type EventDayTestCase struct {
 	expectedNoEvents    bool
 }
 
-// TODO: will these fail if i run them on a different day of the week??
+type CheckAlarmTestCase struct {
+	actual   bool
+	expected bool
+}
+
+func TestCheckAlarm(t *testing.T) {
+	// fixed 'now'
+	now := time.Date(2026, time.December, 10, 9, 0, 0, 0, time.UTC)
+	testcases := []CheckAlarmTestCase{
+		{
+			actual:   checkAlarm("2026-12-10", "10:00", -1800, now),
+			expected: false, // too early and outside reminder window
+		},
+		{
+			actual:   checkAlarm("2026-12-10", "9:15", -1800, now),
+			expected: true, // inside reminder window
+		},
+		{
+			actual:   checkAlarm("2026-12-10", "8:00", -1800, now),
+			expected: false, // past both reminder and event start time
+		},
+		{
+			actual:   checkAlarm("2026-12-11", "2:00", -86400, now),
+			expected: true, // inside very long reminder window
+		},
+	}
+	for n, testcase := range testcases {
+		if testcase.expected != testcase.actual {
+			t.Errorf(`TestCheckAlarm #%d %t, want %t, error`, n, testcase.actual, testcase.expected)
+		}
+	}
+
+}
+
+func TestProcessWithAlarm(t *testing.T) {
+	// create an event that starts in 30 minutes and has a 45-minute reminder
+	now := time.Now()
+	todayDate := now.Format("2006-01-02")
+	halfHourAway := now.Add(30 * time.Minute).Format("15:04")
+	anHourAway := now.Add(time.Hour).Format("15:04")
+	startEndString := halfHourAway + " - " + anHourAway
+
+	testcase := EventTestCase{
+		events: []Event{
+			{
+				AllDay:            "False",
+				Title:             "Test Event",
+				RepeatSymbol:      "",
+				StartEndTimeStyle: startEndString,
+				StartTime:         halfHourAway, // this is used in the alarm calculations
+				StartDate:         todayDate,
+				Alarms: []EventReminder{
+					{
+						Delta:          -2700,
+						DeltaFormatted: "45m",
+						Description:    "A reminder",
+					},
+				},
+			},
+		},
+		expectedText:    startEndString + " Test Event  🔔",
+		expectedTooltip: fmt.Sprintf("<b>Today, %s</b>\n%s Test Event  🔔\n", todayDate, startEndString),
+	}
+	ep := EventProcessor{}
+	ep.init()
+	ep.initDay()
+	ep.process(0, testcase.events)
+
+	actualText := ep.eventInText
+	actualTooltip := ep.tooltipDay.stringify()
+	n := 1
+	if testcase.expectedText != actualText {
+		t.Errorf(`TestProcessWithAlarm text #%d = %q, want %q, error`, n, actualText, testcase.expectedText)
+	}
+	if testcase.expectedTooltip != actualTooltip {
+		t.Errorf(`TestProcessWithAlarm tooltip  #%d = %q, want %q, error`, n, actualTooltip, testcase.expectedTooltip)
+	}
+	if !ep.activeAlarm {
+		t.Errorf(`TestProcessWithAlarm expected activeAlarm == true, error`)
+	}
+
+}
+
 func TestProcess(t *testing.T) {
 	testcases := []EventTestCase{
 		{
@@ -42,8 +125,8 @@ func TestProcess(t *testing.T) {
 					StartDate:         "2026-02-03",
 				},
 			},
-			expectedText:    "13:00 - 13:30 Test Event ",
-			expectedTooltip: "<b>Today, 2026-02-03</b>\n13:00 - 13:30 Test Event \n",
+			expectedText:    "13:00 - 13:30 Test Event  ",
+			expectedTooltip: "<b>Today, 2026-02-03</b>\n13:00 - 13:30 Test Event  \n",
 		},
 		{
 			events: []Event{
@@ -69,8 +152,8 @@ func TestProcess(t *testing.T) {
 					StartDate:         "2026-02-03",
 				},
 			},
-			expectedText:    " Halloween ",
-			expectedTooltip: "<b>Today, 2026-02-03</b>\n Halloween \n14:00 - 15:00 Electrician \n18:00 - 19:30 Tai Chi 🔁\n",
+			expectedText:    " Halloween  ",
+			expectedTooltip: "<b>Today, 2026-02-03</b>\n Halloween  \n14:00 - 15:00 Electrician  \n18:00 - 19:30 Tai Chi 🔁 \n",
 		},
 		{
 			events: []Event{
@@ -82,8 +165,8 @@ func TestProcess(t *testing.T) {
 					StartDate:         "2025-11-31",
 				},
 			},
-			expectedText:    " Hogmanay ",
-			expectedTooltip: "<b>Today, 2025-11-31</b>\n Hogmanay \n",
+			expectedText:    " Hogmanay  ",
+			expectedTooltip: "<b>Today, 2025-11-31</b>\n Hogmanay  \n",
 		},
 	}
 	for n, testcase := range testcases {

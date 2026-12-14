@@ -7,16 +7,23 @@ import (
 )
 
 type Event struct {
-	Title             string `json:"title"`
-	StartDate         string `json:"start-date"`
-	StartTime         string `json:"start-time"`
-	EndDate           string `json:"end-date"`
-	EndTime           string `json:"end-time"`
-	StartEndTimeStyle string `json:"start-end-time-style"`
-	Location          string `json:"location"`
-	Duration          string `json:"duration"`
-	RepeatSymbol      string `json:"repeat-symbol"`
-	AllDay            string `json:"all-day"`
+	Title             string          `json:"title"`
+	StartDate         string          `json:"start-date"`
+	StartTime         string          `json:"start-time"`
+	EndDate           string          `json:"end-date"`
+	EndTime           string          `json:"end-time"`
+	StartEndTimeStyle string          `json:"start-end-time-style"`
+	Location          string          `json:"location"`
+	Duration          string          `json:"duration"`
+	RepeatSymbol      string          `json:"repeat-symbol"`
+	AllDay            string          `json:"all-day"`
+	Alarms            []EventReminder `json:"alarms-list"`
+}
+
+type EventReminder struct {
+	Delta          float32 `json:"delta"`
+	Description    string  `json:"description"`
+	DeltaFormatted string  `json:"delta-formatted"`
 }
 
 type TooltipDetail struct {

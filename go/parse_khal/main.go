@@ -51,6 +51,10 @@ func main() {
 		fmt.Printf(errorTemplate, err)
 	}
 
+	// if active alarms for any of the events, set the class now
+	if ep.activeAlarm {
+		waybarOutput.Class = "active-alarm"
+	}
 	// finally put together the text
 	// if a today event...
 	if ep.eventInText != "" {
